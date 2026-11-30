@@ -25,12 +25,15 @@ apply_bakasu() {
 }
 
 apply_sukisu() {
+  # @$(call git_branch) 占位符的位置随上游布局而定：
+  # 新版在 kernel/kbuild-config/version.mk，旧版在 Kbuild / Makefile。
+  # 以实际包含占位符的文件为准，避免新版布局下静默跳过。
+  local pat=$(echo "${PATTERNS[sukisu_branch]}" | base64 -d)
   local kbuild=""
-  for f in "$KSU_DIR/kernel/Kbuild" "$KSU_DIR/kernel/Makefile"; do
-    if [ -f "$f" ]; then kbuild="$f"; break; fi
+  for f in "$KSU_DIR/kernel/kbuild-config/version.mk" "$KSU_DIR/kernel/Kbuild" "$KSU_DIR/kernel/Makefile"; do
+    if [ -f "$f" ] && grep -qF "$pat" "$f"; then kbuild="$f"; break; fi
   done
   if [ -n "$kbuild" ]; then
-    local pat=$(echo "${PATTERNS[sukisu_branch]}" | base64 -d)
     sed -i "s/${pat}/@${BRAND}/" "$kbuild"
     local rel="${kbuild#${KSU_DIR}/}"
     git -C "$KSU_DIR" update-index --skip-worktree "$rel" 2>/dev/null || true
@@ -41,7 +44,7 @@ apply_sukisu() {
 # KSU_VERSION_BRANCH = git rev-parse --abbrev-ref HEAD。工作流以 --detach 检出
 # （master / 管理器对齐提交），abbrev-ref 返回 "HEAD"，管理器显示
 # "内核完整版本: v1.0.9-xxxx@HEAD"。把分支段固定替换为品牌名，与
-# SukiSU/BakaSU 的版本标识一致。
+# SukiSU-Nova/BakaSU 的版本标识一致。
 apply_finasu() {
   local kbuild="$KSU_DIR/kernel/Kbuild"
   if [ -f "$kbuild" ]; then

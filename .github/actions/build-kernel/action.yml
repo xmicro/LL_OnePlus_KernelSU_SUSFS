@@ -1,5 +1,5 @@
-name: 'Build OnePlus Kernel with SukiSU/BakaSU/FinaSU'
-description: 'Build OnePlus GKI kernel with SukiSU/BakaSU/FinaSU and SUSFS'
+name: 'Build OnePlus Kernel with SukiSU-Nova/BakaSU/FinaSU'
+description: 'Build OnePlus GKI kernel with SukiSU-Nova/BakaSU/FinaSU and SUSFS'
 
 inputs:
   op_config_json:
@@ -11,11 +11,11 @@ inputs:
     required: true
     type: choice
     options:
-      - SukiSU
+      - SukiSU-Nova
       - BakaSU
       - FinaSU
   ksu_branch_or_hash:
-    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type: SukiSU→builtin, BakaSU→main, FinaSU→master)'
+    description: 'KSU branch or commit hash (empty = auto-detect by ksu_type: SukiSU-Nova→builtin, BakaSU→main, FinaSU→master)'
     required: false
     type: string
     default: ""
@@ -24,8 +24,13 @@ inputs:
     required: false
     type: boolean
     default: false
+  use_nomount:
+    description: 'Integrate the NoMount VFS path-redirection metamodule in-tree (CONFIG_NOMOUNT; companion module is shipped separately)'
+    required: false
+    type: boolean
+    default: false
   ksu_commit:
-    description: 'Align the kernel-side KSU version source with the latest officially uploaded manager build: BakaSU checks KernelSU out at this commit, SukiSU rewrites its builtin Makefile REPO_BRANCH to it (empty = follow the passed branch/HEAD)'
+    description: 'Align the kernel-side KSU version source with the latest officially uploaded manager build: BakaSU checks KernelSU out at this commit, SukiSU-Nova rewrites its builtin Makefile REPO_BRANCH to it (empty = follow the passed branch/HEAD)'
     required: false
     type: string
     default: ''
@@ -59,6 +64,11 @@ inputs:
     required: false
     type: string
     default: O2
+  mlgo:
+    description: 'Enable ML compiler-guided optimization (regalloc advisor; skipped when the toolchain rejects the flag)'
+    required: false
+    type: boolean
+    default: true
   clean:
     description: 'Force clean build without ccache acceleration'
     required: false
@@ -178,8 +188,10 @@ runs:
         bindgen="$OP_BINDGEN"
         ds="$OP_DS"
         ntsync="$OP_NTSYNC"
+        sdp900ma="$OP_SDP900MA"
         blacklist_modules="$OP_BLACKLIST_MODULES"
         optimize='${{ inputs.optimize_level }}'
+        mlgo='${{ inputs.mlgo }}'
         
         errors=()
         
@@ -324,10 +336,21 @@ runs:
         elif [[ "$ntsync" != "true" && "$ntsync" != "false" ]]; then
           errors+=("Input 'ntsync' contains invalid characters. Allowed: 'true' or 'false'. Got: '$ntsync'")
         fi
+
+        if [[ -z "$sdp900ma" ]]; then
+          errors+=("Input 'sdp900ma' cannot be empty")
+        elif [[ "$sdp900ma" != "true" && "$sdp900ma" != "false" ]]; then
+          errors+=("Input 'sdp900ma' contains invalid characters. Allowed: 'true' or 'false'. Got: '$sdp900ma'")
+        fi
         
         case "$optimize" in
           O2|O3) ;;
           *) errors+=("optimize_level must be O2 or O3. Got: '$optimize'"); ;;
+        esac
+
+        case "$mlgo" in
+          true|false) ;;
+          *) errors+=("mlgo must be 'true' or 'false'. Got: '$mlgo'"); ;;
         esac
         
         if [ ${#errors[@]} -ne 0 ]; then
@@ -1158,25 +1181,89 @@ runs:
         sed -i 's/protected_modules = \[.*\]/protected_modules = []/' common/modules.bzl || true
         echo "::endgroup::"
 
-    - name: Add SukiSU
+    - name: Add SukiSU-Nova
       shell: bash
-      if: ${{ inputs.ksu_type == 'SukiSU' }}
+      if: ${{ inputs.ksu_type == 'SukiSU-Nova' }}
       run: |
         set -euo pipefail
-        echo "::group::Add SukiSU"
+        echo "::group::Add SukiSU-Nova"
         cd "$KERNEL_PLATFORM_FOLDER"
-        echo "Adding SukiSU..."
+        echo "Adding SukiSU-Nova..."
         KSU_INPUT="${{ inputs.ksu_branch_or_hash }}"
         if [ -z "$KSU_INPUT" ]; then
           # builtin 分支：内置 SUSFS 支持
           KSU_INPUT="builtin"
         fi
-        curl --fail --location --proto '=https' -LSs "https://raw.githubusercontent.com/SukiSU-Ultra/SukiSU-Ultra/main/kernel/setup.sh" | bash -s "$KSU_INPUT"
+        curl --fail --location --proto '=https' -LSs "https://git.zako.shirkneko.top:20004/shirkneko/SukiSU/raw/main/kernel/setup.sh" | bash -s "$KSU_INPUT"
         git submodule update --init --recursive || true
 
-        # 内核侧（builtin 分支）KSU 版本来源：Makefile 以 REPO_BRANCH 指向分支的提交数
-        # 计算 KSU_VERSION = 40000 + 提交数 - 2815（优先 GitHub API，回退本地 rev-list）。
-        # 将 REPO_BRANCH 改写为官方最新上传 Manager 构建的提交，
+        # builtin 分支的 kernel/Makefile 原本是迁移前的模板（旧仓库名、GitHub API、
+        # -4001 偏移），需改写为 zako 新仓库与新版公式（KSU_VERSION = 30000 + 提交数 + 996）。
+        # 上游后来把版本逻辑拆到了 kernel/kbuild-config/version.mk，且默认值已是目标值，
+        # 此时无需改写，只校验；仅旧布局（变量仍在 Makefile）才执行改写。
+        KSU_MK="KernelSU/kernel/Makefile"
+        KSU_VER_MK="KernelSU/kernel/kbuild-config/version.mk"
+        if [ -f "$KSU_VER_MK" ]; then
+          # 新版布局：version.mk 已指向 zako 仓库并使用 +996 偏移，直接校验。
+          if ! grep -qE '^REPO_OWNER[[:space:]]*:= shirkneko$' "$KSU_VER_MK" \
+             || ! grep -qE '^REPO_NAME[[:space:]]*:= SukiSU$' "$KSU_VER_MK" \
+             || ! grep -qE '^VERSION_OFFSET[[:space:]]*:= 996$' "$KSU_VER_MK" \
+             || ! grep -qE '^RELEASE_API_BASE[[:space:]]*:= https://git\.zako\.shirkneko\.top:20004/' "$KSU_VER_MK"; then
+            echo "::error::SukiSU version.mk 的版本来源与预期不符（上游可能再次调整），需重新适配"
+            exit 1
+          fi
+          echo "SukiSU 新版布局：version.mk 已指向 zako 仓库并使用 +996 偏移，跳过改写"
+        else
+        python3 - "$KSU_MK" <<'PY'
+        from pathlib import Path
+        import sys
+
+        path = Path(sys.argv[1])
+        api = "https://git.zako.shirkneko.top:20004/api/v1/repos/$(REPO_OWNER)/$(REPO_NAME)"
+        want = {
+            "REPO_OWNER  :=": "REPO_OWNER  := shirkneko\n",
+            "REPO_NAME   :=": "REPO_NAME   := SukiSU\n",
+            "VERSION_OFFSET  :=": "VERSION_OFFSET  := 996\n",
+            "GITHUB_API_BASE  :=": "GITHUB_API_BASE  := " + api + "\n",
+            "KSU_GITHUB_VER   :=": "KSU_GITHUB_VER   := $(shell $(CURL_BIN) -s \"$(GITHUB_API_BASE)/releases/latest\" 2>/dev/null | grep -o '\"tag_name\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4 | sed 's/^v//')\n",
+            "GITHUB_COMMITS   :=": "GITHUB_COMMITS   := $(shell $(CURL_BIN) -s -D - -o /dev/null \"$(GITHUB_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1\" 2>/dev/null | tr -d '\\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\\([0-9]*\\).*/\\1/p')\n",
+            "RELEASE_API_BASE :=": "RELEASE_API_BASE := " + api + "\n",
+            "KSU_RELEASE_VER  :=": "KSU_RELEASE_VER  := $(shell $(CURL_BIN) -s \"$(RELEASE_API_BASE)/releases/latest\" 2>/dev/null | grep -o '\"tag_name\":\"[^\"]*\"' | head -1 | cut -d'\"' -f4 | sed 's/^v//')\n",
+            "RELEASE_COMMITS  :=": "RELEASE_COMMITS  := $(shell $(CURL_BIN) -s -D - -o /dev/null \"$(RELEASE_API_BASE)/commits?sha=$(REPO_BRANCH)&limit=1\" 2>/dev/null | tr -d '\\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\\([0-9]*\\).*/\\1/p')\n",
+            "KSU_VERSION     :=": "KSU_VERSION     := $(if $(LOCAL_COUNT),$(shell expr $(VERSION_BASE) + $(LOCAL_COUNT) + $(VERSION_OFFSET)),13000)\n",
+        }
+        lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+        out, seen = [], set()
+        for line in lines:
+            for prefix, repl in want.items():
+                if line.startswith(prefix):
+                    out.append(repl)
+                    seen.add(prefix)
+                    break
+            else:
+                out.append(line)
+        aliases = {
+            "GITHUB_API_BASE  :=": "RELEASE_API_BASE :=",
+            "KSU_GITHUB_VER   :=": "KSU_RELEASE_VER  :=",
+            "GITHUB_COMMITS   :=": "RELEASE_COMMITS  :=",
+        }
+        missing = sorted(
+            prefix for prefix in want
+            if prefix not in aliases.values()
+            and prefix not in seen
+            and aliases.get(prefix, prefix) not in seen
+        )
+        if missing:
+            raise SystemExit("SukiSU builtin kernel/Makefile 版本来源改写失败: " + ", ".join(missing))
+        path.write_text("".join(out), encoding="utf-8")
+        print("Patched SukiSU builtin kernel/Makefile (zako repo, +996 offset)")
+        PY
+        fi
+        if grep -qE 'SukiSU-Nova|api\.github\.com' "$KSU_MK"; then
+          echo "::error::SukiSU builtin kernel/Makefile 仍引用旧仓库，版本来源改写失败"
+          exit 1
+        fi
+
         # 保证内核 KSU 版本与拉取的管理器安装包严格一致
         KSU_COMMIT="${{ inputs.ksu_commit }}"
         if [ -n "$KSU_COMMIT" ]; then
@@ -1187,126 +1274,137 @@ runs:
             echo "::error::官方构建提交 $KSU_COMMIT 不在 KernelSU 仓库中，无法对齐版本来源"
             exit 1
           fi
-          if ! sed -i -E "s|^(REPO_BRANCH[[:space:]]*[:?+]?=)[[:space:]]*main[[:space:]]*\$|\1 $KSU_COMMIT|" KernelSU/kernel/Makefile; then
-            echo "::error::改写 KernelSU/kernel/Makefile 的 REPO_BRANCH 失败，无法对齐管理器版本"
+          # REPO_BRANCH 所在文件随上游布局而定：新版在 kbuild-config/version.mk，
+          # 旧版在 kernel/Makefile。两处都尝试，以实际命中的为准。
+          KSU_BRANCH_FILE=""
+          for KSU_CAND in "$KSU_VER_MK" "$KSU_MK"; do
+            [ -f "$KSU_CAND" ] || continue
+            grep -qE '^REPO_BRANCH[[:space:]]*[:?+]?=' "$KSU_CAND" && { KSU_BRANCH_FILE="$KSU_CAND"; break; }
+          done
+          if [ -z "$KSU_BRANCH_FILE" ]; then
+            echo "::error::未找到 REPO_BRANCH 定义（上游 Makefile/version.mk 结构可能已变化），无法对齐管理器版本"
             exit 1
           fi
-          if ! grep -qE "^REPO_BRANCH[[:space:]]*[:?+]?=[[:space:]]*$KSU_COMMIT[[:space:]]*\$" KernelSU/kernel/Makefile; then
-            echo "::error::未能在 KernelSU/kernel/Makefile 中对齐 REPO_BRANCH（上游 Makefile 结构可能已变化），无法对齐管理器版本"
+          if ! sed -i -E "s|^(REPO_BRANCH[[:space:]]*[:?+]?=)[[:space:]]*main[[:space:]]*\$|\1 $KSU_COMMIT|" "$KSU_BRANCH_FILE"; then
+            echo "::error::改写 $KSU_BRANCH_FILE 的 REPO_BRANCH 失败，无法对齐管理器版本"
             exit 1
           fi
-          echo "SukiSU 内核侧版本来源已对齐官方上传构建提交 $KSU_COMMIT (KSU 版本 $((40000 + $(git -C KernelSU rev-list --count "$KSU_COMMIT") - 2815)))"
+          if ! grep -qE "^REPO_BRANCH[[:space:]]*[:?+]?=[[:space:]]*$KSU_COMMIT[[:space:]]*\$" "$KSU_BRANCH_FILE"; then
+            echo "::error::未能在 $KSU_BRANCH_FILE 中对齐 REPO_BRANCH（上游结构可能已变化），无法对齐管理器版本"
+            exit 1
+          fi
+          echo "SukiSU-Nova 内核侧版本来源已对齐官方上传构建提交 $KSU_COMMIT (KSU 版本 $((30000 + $(git -C KernelSU rev-list --count "$KSU_COMMIT") + 996)))"
         fi
 
-        # SukiSU 版本名默认带 @分支名 后缀，改写为品牌标识
+        # SukiSU-Nova 版本名默认带 @分支名 后缀，改写为品牌标识
         if [ -f "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" ]; then
           bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" sukisu
-          echo "✅ SukiSU 版本标识已注入 @LingLuo"
+          echo "✅ SukiSU-Nova 版本标识已注入 @LingLuo"
         fi
 
-        # ── Kernel-tree API compatibility for SukiSU (auto-detected, all kernel versions) ──
-        # Newer BSP kernel trees (sm8845/sm8850/mt6789/mt6993, android16-6.12.38+) diverged
-        # from what the builtin branch expects and fail to compile without these fixes:
-        # 1) struct netlink_kernel_cfg lost its `cb_mutex` member -> the dynamic member
-        #    table in kpm/super_access.c references a non-existent member (compile error).
-        # 2) security_add_hooks() takes a `const struct lsm_id *lsmid` instead of a
-        #    `const char *`; the struct lsm_id string field is named `name` or `lsm`
-        #    depending on the tree, so the field is detected at build time.
-        # 3) KERNEL_SU_UAPI_VERSION on the builtin branch can lag the manager built
-        #    from main; the dynamic sync below closes the gap whenever it reopens.
-        # （2026-10-24 清理：pkg_observer track_throne 标志 / selinux 跳板 /
-        #   manager ioctl 三项一次性兼容已随 SukiSU builtin ce75122b
-        #   （2026-10-21 同步官方 KernelSU）上游修复而移除：pkg_observer 回归
-        #   track_throne(false)，selinux_hide 改为静态函数指针，动态管理器
-        #   ioctl 重构。KSU_KERNEL_DIR 兼容已恢复（见下方第 4 项）：builtin
-        #   的 ifeq filter 只拦绝对路径，拦不住 6.12 OP 树相对的
-        #   "../drivers/kernelsu"，上游并未真正修复。）
-        NETLINK_H="$COMMON_KERNEL_FOLDER/include/linux/netlink.h"
-        if [ -f "$NETLINK_H" ] && ! grep -q "cb_mutex" "$NETLINK_H"; then
-          # builtin 新布局把 kpm 从 kernel/kpm 挪到 kernel/extension/kpm；只认旧路径会让
-          # 这段兼容静默失效（6.12 全部在 super_access.c 编译失败）。两种路径都扫。
-          KPM_PATCHED=0
-          while IFS= read -r SU_SUPER; do
-            [ -n "$SU_SUPER" ] || continue
-            if grep -q "DEFINE_MEMBER(netlink_kernel_cfg, cb_mutex)" "$SU_SUPER"; then
-              sed -i '/DEFINE_MEMBER(netlink_kernel_cfg, cb_mutex)/d' "$SU_SUPER"
-              echo "🔧 compat: dropped DEFINE_MEMBER(netlink_kernel_cfg, cb_mutex) in ${SU_SUPER#"$KSU_FOLDER"/} (member removed in this kernel tree)"
-              KPM_PATCHED=$((KPM_PATCHED + 1))
-            fi
-          done <<< "$(find "$KSU_FOLDER/kernel" -maxdepth 3 -type f -path '*/kpm/super_access.c' 2>/dev/null)"
-          echo "🔧 compat: netlink_kernel_cfg.cb_mutex fixups applied: $KPM_PATCHED"
+        # ── Kernel-tree API compatibility for SukiSU-Nova ──
+        # （2026-11-28 清理：以下三项一次性兼容已随 SukiSU builtin 28d8c0f8 /
+        #   38f7005d 上游重构而移除：
+        #   - LSM 槽位链式钩挂（fix_lsm_hook.py）：上游已无 security_add_hooks，
+        #     hook/lsm_hook.c 拆为 hook/lsm/{static,list,ultralegacy}.c，>= 6.8 的
+        #     static.c 直接改写既有 static-call 槽位，不再注册第 4 个 LSM；
+        #   - security_add_hooks 的 const struct lsm_id * 兼容：该调用已不存在；
+        #   - KSU_KERNEL_DIR 通配符保护：上游改用 MDIR := $(realpath ...)，
+        #     KSU_KERNEL_DIR 变量已移除，6.12 相对 $(src) 问题从根上消除。）
+
+        # Dynamic UAPI sync (scripts/sukisu_uapi_sync/sync.sh): 对齐官方
+        # main 分支管理器的 UAPI。builtin 现为 6（与 main 持平），本步当前
+        # 为无操作；脚本内容自适应且幂等，main 未来升 7/8 而 builtin 滞后时
+        # 自动补齐缺失常量/标志/ioctl 并抬升 KERNEL_SU_UAPI_VERSION（含
+        # infra/symbol_resolver 内核侧接线）。
+        if [ -f "$GITHUB_WORKSPACE/scripts/sukisu_uapi_sync/sync.sh" ]; then
+          bash "$GITHUB_WORKSPACE/scripts/sukisu_uapi_sync/sync.sh" "$KSU_FOLDER"
         fi
 
-        LSM_HOOKS_H="$COMMON_KERNEL_FOLDER/include/linux/lsm_hooks.h"
-        SU_LSM="$KSU_FOLDER/kernel/hook/lsm_hook.c"
-        if [ -f "$LSM_HOOKS_H" ] && [ -f "$SU_LSM" ]; then
-          if grep -q "const struct lsm_id \*lsmid" "$LSM_HOOKS_H" && grep -q 'security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu")' "$SU_LSM"; then
-            LSM_FIELD="$(sed -n '/struct lsm_id {/,/};/p' "$LSM_HOOKS_H" | grep -oE 'const char[[:space:]]+\*[a-z_]+' | head -n1 | sed -E 's/const char[[:space:]]+\*//')"
-            LSM_FIELD="${LSM_FIELD:-name}"
-            sed -i 's|security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), "ksu");|{ static const struct lsm_id ksu_lsm_id = { .'"$LSM_FIELD"' = "ksu", .id = 0 }; security_add_hooks(ksu_hooks, ARRAY_SIZE(ksu_hooks), \&ksu_lsm_id); }|' "$SU_LSM"
-            echo "🔧 compat: security_add_hooks migrated to the const struct lsm_id * API (field: $LSM_FIELD)"
+        # SukiSU 的 compat.mk 以 security.h 是否含 "struct selinux_state " 推断
+        # avc_has_perm() 是否带 selinux_state 参数。6.6 的 security.h 仍有该结构体，
+        # 但 avc_has_perm() 已是 5 参数签名，探测误判后 perm.c 多传一个参数而编译
+        # 失败。改为要求 avc.h 中 avc_has_perm() 的声明本身含 selinux_state。
+        # 探测命令不能含不配对的括号，否则 make 解析 ifeq (...) 会报
+        # "invalid syntax in conditional"，所以用正则 . 来匹配函数名的左括号。
+        COMPAT_MK="$KSU_FOLDER/kernel/kbuild-config/compat.mk"
+        if [ -f "$COMPAT_MK" ] \
+           && grep -q 'struct selinux_state ' "$COMMON_KERNEL_FOLDER/security/selinux/include/security.h" \
+           && ! grep -A3 'int avc_has_perm(' "$COMMON_KERNEL_FOLDER/security/selinux/include/avc.h" | grep -q 'selinux_state'; then
+          if grep -q 'grep -A3 "int avc_has_perm."' "$COMPAT_MK"; then
+            echo "compat.mk: avc_has_perm signature probe already patched"
+          else
+            python3 - "$COMPAT_MK" <<'PYEOF'
+        import sys
+
+        path = sys.argv[1]
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+
+        old = 'ifeq ($(shell grep -q "struct selinux_state " $(srctree)/security/selinux/include/security.h; echo $$?),0)\nCFLAGS_core/init.o += -DKSU_COMPAT_HAS_SELINUX_STATE\nendif'
+        new = ('# avc_has_perm() dropped the selinux_state argument in 6.4 while the struct\n'
+               '# itself survives, so probe the declaration rather than the struct.\n'
+               'ifeq ($(shell grep -A3 "int avc_has_perm." $(srctree)/security/selinux/include/avc.h 2>/dev/null | grep -c "selinux_state"),0)\n'
+               'else\n'
+               'CFLAGS_core/init.o += -DKSU_COMPAT_HAS_SELINUX_STATE\n'
+               'endif')
+        if text.count(old) != 1:
+            raise SystemExit("compat.mk: KSU_COMPAT_HAS_SELINUX_STATE probe pattern not found")
+        text = text.replace(old, new, 1)
+        with open(path, "w", encoding="utf-8") as f:
+            f.write(text)
+        PYEOF
+            echo "$COMPAT_MK: KSU_COMPAT_HAS_SELINUX_STATE now probes the avc_has_perm declaration"
           fi
         fi
 
-        # 3) Dynamic UAPI sync (scripts/susfs_compat/sync_uapi.sh): 对齐官方
-        #    main 分支管理器的 UAPI。builtin 现为 6（与 main 持平），本步当前
-        #    为无操作；脚本内容自适应且幂等，main 未来升 7/8 而 builtin 滞后时
-        #    自动补齐缺失常量/标志/ioctl 并抬升 KERNEL_SU_UAPI_VERSION（含
-        #    infra/symbol_resolver 内核侧接线）。
-        if [ -f "$GITHUB_WORKSPACE/scripts/susfs_compat/sync_uapi.sh" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/susfs_compat/sync_uapi.sh" "$KSU_FOLDER"
-        fi
-
-        # 4) 6.12 GKI 树（canoe/mt6789/mt6993 等）以 O=out 构建：make -C out 时
-        #    kbuild 给 drivers/kernelsu 的 $(src) 是 "../drivers/kernelsu"（相对），
-        #    builtin Makefile 的 "KSU_KERNEL_DIR := $(srctree)/$(src)"（其 ifeq
-        #    filter 只拦绝对路径）再拼一层相对 $(srctree) 得到
-        #    "../../drivers/kernelsu"，preinit runner 规则在 make 规则求值阶段即报
-        #      No rule to make target '../../drivers/kernelsu/preinit/runner/runner.c'
-        #    改为 $(wildcard) 自校验拼接：拼出的路径看得到 runner.c 才用它，
-        #    否则退回 $(src)；≤6.6 树取值与原来一致（FinaSU 同款修法）。
-        SU_KB="$KSU_FOLDER/kernel/Makefile"
-        if [ -f "$SU_KB" ] && grep -qF 'KSU_KERNEL_DIR := $(srctree)/$(src)' "$SU_KB"; then
-          sed -i 's|^KSU_KERNEL_DIR := \$(srctree)/\$(src)$|KSU_KERNEL_DIR := $(if $(wildcard $(srctree)/$(src)/preinit/runner/runner.c),$(srctree)/$(src),$(src))|' "$SU_KB"
-          grep -qF 'KSU_KERNEL_DIR := $(if $(wildcard $(srctree)/$(src)/preinit/runner/runner.c),$(srctree)/$(src),$(src))' "$SU_KB" \
-            || { echo "::error::SukiSU Makefile KSU_KERNEL_DIR 重写失败（上游结构可能已变化）"; exit 1; }
-          echo "🔧 compat: SukiSU KSU_KERNEL_DIR wildcard-guarded against 6.12 relative \$(src)"
+        # SukiSU 的 cflags.mk 在非 debug 模式下给 init.o 加 -g0 剥离 DWARF。旧内核的
+        # genksyms 走 $(CPP) 预处理不读 DWARF，无影响；但 6.12 启用
+        # CONFIG_GENDWARFKSYMS=y 后，gendwarfksyms 必须从 .o 读 DWARF 才能算导出符号
+        # 的版本 CRC，-g0 导致 "dwarf_get_units failed: no debugging information"。
+        # 仅在内核启用 GENDWARFKSYMS 时把 -g0 换回 -g，其余 strip 优化保持不变。
+        CFLAGS_MK="$KSU_FOLDER/kernel/kbuild-config/cflags.mk"
+        if [ -f "$CFLAGS_MK" ] \
+           && grep -q '^CONFIG_GENDWARFKSYMS=y' "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" \
+           && grep -q -- '-g0 -fno-unwind-tables' "$CFLAGS_MK"; then
+          sed -i 's/CFLAGS_core\/init.o += -g0 -fno-unwind-tables/CFLAGS_core\/init.o += -g -fno-unwind-tables/' "$CFLAGS_MK"
+          echo "$CFLAGS_MK: init.o keeps DWARF (-g) for gendwarfksyms"
         fi
 
         cd KernelSU/kernel
 
-        # SukiSU Kbuild 自动计算版本 (40000 + REPO_BRANCH 指向分支的提交数 - 2815)
+        # SukiSU-Nova Kbuild 自动计算版本 (30000 + REPO_BRANCH 指向分支的提交数 + 996)
         KSU_COMMIT_SHA=$(git rev-parse HEAD)
         echo "KSU_COMMIT_SHA=$KSU_COMMIT_SHA" >> $GITHUB_ENV
         echo "KSU_COMMIT_DATE=$(git log -1 --format=%cd --date=format:'%Y-%m-%d %H:%M:%S %z' 2>/dev/null || echo unknown)" >> $GITHUB_ENV
 
         # 计算 KSUVER 用于 ZIP 命名（与 Kbuild 同源：已对齐时用官方构建提交的提交数，
-        # 否则回退 GitHub API main 分支提交数）
+        # 否则用 zako API 的 main 分支提交数，最后回退本地 rev-list）
         if [ -n "${KSU_COMMIT:-}" ]; then
           COMMITS=$(git rev-list --count "$KSU_COMMIT")
         else
-          COMMITS=$(curl -sI -H "Authorization: Bearer ${{ inputs.github_token }}" \
-            "https://api.github.com/repos/SukiSU-Ultra/SukiSU-Ultra/commits?sha=main&per_page=1" \
-            | grep -i '^link:' | sed -n 's/.*page=\([0-9]*\)>; rel="last".*/\1/p' || true)
+          COMMITS=$(curl -s -D - -o /dev/null \
+            "https://git.zako.shirkneko.top:20004/api/v1/repos/shirkneko/SukiSU/commits?sha=main&limit=1" \
+            | tr -d '\r' | sed -n 's/^[Xx]-[Tt]otal-[Cc]ount:[[:space:]]*\([0-9]*\).*/\1/p' || true)
           if [ -z "$COMMITS" ]; then
-            COMMITS=$(git rev-list --count HEAD 2>/dev/null || echo "0")
+            COMMITS=$(git rev-list --count main 2>/dev/null || echo "0")
           fi
         fi
-        KSU_VERSION=$(expr 40000 + ${COMMITS:-0} - 2815)
+        KSU_VERSION=$(expr 30000 + ${COMMITS:-0} + 996)
         
         
         cd ..
         
-        echo "Add SukiSU Configuration Settings"
+        echo "Add SukiSU-Nova Configuration Settings"
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_KSU=y
         EOF
         
-        echo "SukiSU" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
+        echo "SukiSU-Nova" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "$KSU_VERSION" >> "${ARTIFACTS_FOLDER}/${OP_MODEL}_${OP_OS_VERSION}.txt"
         echo "KSUVER=$KSU_VERSION" >> $GITHUB_ENV
-        echo "SukiSU Version: $KSU_VERSION"
-        echo "✅ SukiSU added (branch/commit: $KSU_INPUT, sha: ${KSU_COMMIT_SHA:0:8})"
+        echo "SukiSU-Nova Version: $KSU_VERSION"
+        echo "✅ SukiSU-Nova added (branch/commit: $KSU_INPUT, sha: ${KSU_COMMIT_SHA:0:8})"
         echo "::endgroup::"
 
     - name: Add BakaSU
@@ -1423,6 +1521,17 @@ runs:
           ln -s ../uapi KernelSU/kernel/uapi
           echo "Linked KernelSU/uapi -> KernelSU/kernel/uapi for in-tree build"
         fi
+        # FinaSU 固定使用 SUSFS Inline 后端；所选提交必须包含该后端。
+        if ! grep -qE '^[[:space:]]*config KSU_HOOK_SUSFS_INLINE' KernelSU/kernel/Kconfig || \
+           [ ! -x KernelSU/kernel/tools/check_susfs_inline.sh ]; then
+          echo "::error::选定的 FinaSU 提交不支持 SUSFS Inline，请使用最新构建通道或更新的提交"
+          exit 1
+        fi
+        if [ "${OP_SUSFS}" != "true" ]; then
+          echo "::error::SUSFS Inline 需要设备配置启用 SUSFS"
+          exit 1
+        fi
+        HOOK_CONFIG="CONFIG_KSU_HOOK_SUSFS_INLINE=y"
         # 6.12 树上 drivers/kernelsu/include 的 -I 未生效（klog.h / arch.h / util.h
         # 走 "klog.h" 形式引用会 fatal error not found），而 -I$(KSU_KERNEL_DIR)
         # 本身是可用的。把 include/ 下的头文件在驱动根目录补一层同名软链，
@@ -1442,6 +1551,8 @@ runs:
         fi
         cat >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig" <<EOF
         CONFIG_KSU=y
+        CONFIG_KALLSYMS_ALL=y
+        $HOOK_CONFIG
         EOF
 
         # 将 FinaSU 官方管理器签名证书注入内核第二信任槽（EXPECTED_SIZE2/HASH2）。
@@ -1502,7 +1613,7 @@ runs:
         #   No rule to make target '../../drivers/kernelsu/preinit/runner/runner.c'
         # （此前两步法补丁强制 KSU_NO_PREINIT 关掉 preinit 故未暴露；切到内置
         # SUSFS 保留 kprobe preinit 后必现）。改为 $(wildcard) 自校验拼接
-        # （SukiSU builtin 同款手法）：拼出的路径看得到 runner.c 才用它，否则
+        # （SukiSU-Nova builtin 同款手法）：拼出的路径看得到 runner.c 才用它，否则
         # 退回 $(src)；≤6.6 树 $(src) 相对 + $(srctree) 绝对，取值与原来一致。
         FINA_KB="$KSU_FOLDER/kernel/Kbuild"
         if [ -f "$FINA_KB" ] && grep -qF 'KSU_KERNEL_DIR := $(srctree)/$(src)' "$FINA_KB"; then
@@ -1515,7 +1626,7 @@ runs:
         # 内核完整版本号（KSU_VERSION_FULL，形如 v<tag>-<sha>@<branch>）分支段校准：
         # 工作流以 --detach 检出（master / 管理器对齐提交），rev-parse --abbrev-ref
         # 返回 "HEAD"，管理器「内核完整版本」显示 v1.0.x-xxxx@HEAD。
-        # 与 SukiSU/BakaSU 一致替换为品牌名 @LingLuo（ksu_post_setup.sh finasu 模式）
+        # 与 SukiSU-Nova/BakaSU 一致替换为品牌名 @LingLuo（ksu_post_setup.sh finasu 模式）
         bash "$GITHUB_WORKSPACE/scripts/ksu_post_setup.sh" "$KSU_FOLDER" finasu
         grep -qF 'KSU_VERSION_FULL := v$(if $(KSU_VERSION_TAG),$(KSU_VERSION_TAG),unknown)-$(KSU_VERSION_SHA)@LingLuo' KernelSU/kernel/Kbuild \
           || { echo "::error::FinaSU 内核完整版本号分支段替换失败（上游 Kbuild 版本行可能已变化）"; exit 1; }
@@ -1542,6 +1653,29 @@ runs:
         echo "Applying SUSFS patches..."
         cp "$SUSFS_FOLDER/kernel_patches/fs/"* "$COMMON_KERNEL_FOLDER/fs/"
         cp "$SUSFS_FOLDER/kernel_patches/include/linux/"* "$COMMON_KERNEL_FOLDER/include/linux/"
+
+        # susfs4ksu R28 新增 getpriority/priority uid filter 特性，整套代码（含
+        # susfs_switch_to_ksu_domain / susfs_restore_creds 两个辅助函数）以
+        # CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER 为开关。SukiSU-Nova/FinaSU 驱动已
+        # 自带该 Kconfig，BakaSU 仍未定义；仅对缺少该选项的驱动把 guard 上提到
+        # CONFIG_KSU_SUSFS，避免未使用函数/隐式声明导致编译失败。
+        # 仅改写预处理指令行：susfs.c 里 copy_config_to_buf() 的
+        # "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER\n" 字符串字面量保持原样，管理器
+        # 仍能按原名识别该特性。补丁只改 +#ifdef/+#endif 行，hunk 行数不变。
+        SU_PRIORITY_KCONFIG=0
+        if [ -f "$KSU_FOLDER/kernel/Kconfig" ] && grep -q '^config KSU_SUSFS_PRIORITY_UID_FILTER' "$KSU_FOLDER/kernel/Kconfig"; then
+          SU_PRIORITY_KCONFIG=1
+          echo "Driver defines KSU_SUSFS_PRIORITY_UID_FILTER; keeping its guard"
+        else
+          PRIORITY_PATCH="$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${SUSFS_KERNEL_BRANCH}.patch"
+          for PRIORITY_FILE in "$PRIORITY_PATCH" \
+                               "$COMMON_KERNEL_FOLDER/fs/susfs.c" \
+                               "$COMMON_KERNEL_FOLDER/include/linux/susfs.h"; do
+            [ -f "$PRIORITY_FILE" ] || continue
+            sed -i -E '/^[+ ]*#[[:space:]]*(ifdef|ifndef|endif).*CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/ s/CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER/CONFIG_KSU_SUSFS/' "$PRIORITY_FILE"
+          done
+          echo "Normalized the priority uid filter guard to CONFIG_KSU_SUSFS"
+        fi
         
         susfs_version=$(grep '#define SUSFS_VERSION' "$COMMON_KERNEL_FOLDER/include/linux/susfs.h" | awk -F'"' '{print $2}')
         echo "SUSVER=$susfs_version" >> $GITHUB_ENV
@@ -1556,7 +1690,7 @@ runs:
           # docs/builtin-integration.md）。上游明确要求驱动树不再套用
           # 10_enable_susfs_for_ksu.patch —— 多数 hunk 已内置、钩子模型不同，
           # 强套必然 reject（master 重构后 Kconfig/adb_root.c/sucompat.h/
-          # setuid_hook.h/selinux/* 七处漂移）。与 SukiSU/BakaSU 同路子：
+          # setuid_hook.h/selinux/* 七处漂移）。与 SukiSU-Nova/BakaSU 同路子：
           # defconfig 打开 CONFIG_KSU_SUSFS 即可（下方统一片段已含）。
           # 按检出内容检测；master / 管理器对齐提交均含内置集成，
           # 检测不到即固定到了过老提交，显式报错而不是静默丢掉 SUSFS。
@@ -1585,9 +1719,9 @@ runs:
             exit 1
           fi
         else
-          # SukiSU (builtin) / BakaSU (main) 内核代码已内置 SUSFS 集成 (config KSU_SUSFS)，
+          # SukiSU-Nova (builtin) / BakaSU (main) 内核代码已内置 SUSFS 集成 (config KSU_SUSFS)，
           # 无需再对 KSU 树打 10_enable_susfs_for_ksu.patch，仅保留内核侧 SUSFS 补丁。
-          echo "SukiSU/BakaSU 使用内置 SUSFS 支持，跳过 KSU 树 SUSFS 补丁"
+          echo "SukiSU-Nova/BakaSU 使用内置 SUSFS 支持，跳过 KSU 树 SUSFS 补丁"
         fi
         
         cd "$COMMON_KERNEL_FOLDER"
@@ -1668,7 +1802,7 @@ runs:
         bash "$GITHUB_WORKSPACE/scripts/susfs_compat/apply_kernel_susfs_patch.sh" \
           "$COMMON_KERNEL_FOLDER" \
           "$SUSFS_FOLDER/kernel_patches/50_add_susfs_in_${{ env.SUSFS_KERNEL_BRANCH }}.patch"
-        
+
         # SUSFS's OPEN_REDIRECT code unconditionally calls VMA_PAD_START(), which
         # only exists on GKI branches that carry Google's page-size-migration
         # feature (added to each android version's kernel/common branch at a
@@ -1679,16 +1813,6 @@ runs:
         if grep -q 'VMA_PAD_START(' ./fs/proc/task_mmu.c && ! grep -qE '#include <linux/pgsize_migration(_inline)?\.h>|define VMA_PAD_START' ./fs/proc/task_mmu.c; then
           sed -i '\|#include "internal.h"|a\\n#undef VMA_PAD_START\n#ifndef VMA_PAD_START\n#define VMA_PAD_START(vma) ((vma)->vm_end)\n#endif' fs/proc/task_mmu.c
           echo "Added VMA_PAD_START fallback definition to fs/proc/task_mmu.c"
-        fi
-
-        # 把 SUSFS 的 SELinux 集成切换到新 selinux_hide 模型（BakaSU 同步
-        # tiann 上游新模型后已删除 fake_state 定义）：<6.6 的 &fake_state
-        # 调用切换为 backup_sepolicy + 8 参 security_context_to_sid_with_policy，
-        # >=6.6 的 6 参调用/声明归一化为 8 参（新模型签名）。脚本按 KernelSU
-        # 实际形态自动跳过旧模型检出；幂等。FinaSU 内置 SUSFS 集成自带新版
-        # selinux_hide（CONFIG_KSU_SUSFS 下导出 my_* 符号），跳过。
-        if [ "${{ inputs.ksu_type }}" != "FinaSU" ] && [ -f "$GITHUB_WORKSPACE/scripts/susfs_compat/apply_selinux_new_model.sh" ]; then
-          bash "$GITHUB_WORKSPACE/scripts/susfs_compat/apply_selinux_new_model.sh" "$KSU_FOLDER"
         fi
 
         # Revert Fake kernel patch
@@ -1731,6 +1855,8 @@ runs:
             fi
           fi
         fi
+        patch -p1 --forward < "$KERNEL_PATCHES_FOLDER/common/hide_adb_jdwp_sockets.patch"
+
         echo "✅ SUSFS patches applied"
         
         echo "Add SUSFS Configuration Settings"
@@ -1753,7 +1879,20 @@ runs:
         CONFIG_KSU_SUSFS_SUS_MAP=y
         CONFIG_KSU_SUSFS_SUS_SU=n
         EOF
+
+        if [ "$SU_PRIORITY_KCONFIG" = "1" ]; then
+          echo "CONFIG_KSU_SUSFS_PRIORITY_UID_FILTER=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        fi
         
+        echo "::endgroup::"
+
+    - name: Apply Kernel Compatibility Fixes
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Apply kernel compatibility fixes"
+        python3 "$GITHUB_WORKSPACE/scripts/oneplus_compat/apply_kernel_fixes.py" \
+          "$COMMON_KERNEL_FOLDER" "${OP_SOC:-}"
         echo "::endgroup::"
 
     - name: Add BBG
@@ -1773,7 +1912,15 @@ runs:
         case "$OP_BRANCH" in
           wild/sm8850|wild/sm8845)
             echo "Applying BBG efisp abl whitelist patch"
-            patch -p1 < "$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-abl-and-efisp-flashing-for-efisp-exploit-devices.patch"
+            BBG_HELPER="Baseband-guard/blkdev_helper.c"
+            BBG_INCLUDE='#include <linux/kstrtox.h>'
+            grep -qF "$BBG_INCLUDE" "$BBG_HELPER" || \
+              sed -i "/^#include \"blkdev_helper.h\"$/a $BBG_INCLUDE" "$BBG_HELPER"
+            # setup.sh now adds blk.h here, so the old include hunk fails
+            # even though kstrtox.h is still needed for kstrtobool().
+            perl -0pe 's/^@@ [^\n]*\n(?:(?!^@@ ).)*?kstrtox\.h[^\n]*\n(?:(?!^@@ ).)*?(?=^@@ |^diff --git|\z)//ms' \
+              "$KERNEL_PATCHES_FOLDER/common/bbg/0001-Enable-abl-and-efisp-flashing-for-efisp-exploit-devices.patch" \
+              | patch -p1
           ;;
         esac
         
@@ -1902,7 +2049,7 @@ runs:
             dest_path="$COMMON_KERNEL_FOLDER/kernel/module_overlay/modules/${module_name}.ko"
           fi
           
-          if [ -z "$dest_path" ]; then
+          if [ -n "$dest_path" ]; then
             cp -v -- "$file" "$dest_path"
           fi
           
@@ -1913,9 +2060,20 @@ runs:
           fi
         done
 
-        ccache --set-config=extra_files_to_hash="$copied_modules"
+        echo "CCACHE_EXTRAFILES=$copied_modules" >> "$GITHUB_ENV"
         
         echo "✅ Other patches applied"
+        echo "::endgroup::"
+
+    - name: Add Faster SDP Charging support
+      if: ${{ env.OP_SDP900MA == 'true' }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add Faster SDP Charging support"
+        cd "$COMMON_KERNEL_FOLDER"
+        patch -p1 < "$KERNEL_PATCHES_FOLDER/oneplus/0001-misc-oplus-sdp-900ma.patch"
+        echo "✅ Faster SDP Charging support patch applied"
         echo "::endgroup::"
 
     - name: Apply Optimisation Patches
@@ -2162,8 +2320,26 @@ runs:
         CONFIG_IP6_NF_TARGET_MASQUERADE=y
         EOF
 
+    - name: Ensure devtmpfs for first-stage mount
+      shell: bash
+      # 唯一需要无条件保证的选项。Droidspaces 步骤在 ds=false 时整体跳过，
+      # 而 DEVTMPFS 一旦缺失，ueventd 建不出 /dev/block/by-name/*，
+      # first-stage mount 失败，刷入后卡开机第一屏（无 panic、无 pstore）。
+      #
+      # 除这一项外不要在这里追加任何“顺手对齐”的配置：厂商 defconfig 片段
+      # 与 vendor 分区预编译 .ko 是按原厂布局构建的，额外改动 SYSVIPC /
+      # USER_NS / BT / TLS 等都会漂移 kABI，表现为模块 CRC 校验失败、
+      # Exec format error、声卡反复 probe defer 等功能性故障。
+      run: |
+        set -euo pipefail
+        echo "CONFIG_DEVTMPFS=y" >> "$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+
     - name: Add Droidspaces support
       shell: bash
+      # 与上游保持一致：整个步骤（含 kABI 补丁）只在 ds=true 时执行。
+      # kABI 补丁会重排 sysv_sem / sysv_shm / mq_bytes 到 ANDROID_KABI_RESERVE
+      # 槽位，本身就会改变结构体布局，因此绝不能无条件应用 —— 原厂未打补丁
+      # 的 .ko 期望的是原始布局。
       if: ${{ env.OP_DS == 'true' }}
       run: |
         echo "::group::Add Droidspaces Support"
@@ -2199,12 +2375,14 @@ runs:
         CONFIG_DEVTMPFS=y
         CONFIG_PID_NS=y
         CONFIG_POSIX_MQUEUE=y
-        CONFIG_NETFILTER_XT_TARGET_REJECT=y
+        CONFIG_IP_NF_TARGET_REJECT=y
+        CONFIG_IP6_NF_TARGET_REJECT=y
         CONFIG_NETFILTER_XT_TARGET_LOG=y
         CONFIG_NETFILTER_XT_MATCH_RECENT=y
         CONFIG_USER_NS=y
+        CONFIG_MACVLAN=y
         EOF
-        
+
         if [ "${{ env.OP_RUST_BUILD }}" = "true" ]; then
           echo "Add IPC NS missing symbols for rust binder"
           if ! grep -q 'EXPORT_SYMBOL.*put_ipc_ns' "$COMMON_KERNEL_FOLDER/ipc/namespace.c"; then
@@ -2280,6 +2458,50 @@ runs:
         rollback_rekernel
         echo "::error::Re-Kernel integration failed"
         exit 1
+
+    - name: Add NoMount
+      if: ${{ inputs.use_nomount }}
+      shell: bash
+      run: |
+        set -euo pipefail
+        echo "::group::Add NoMount"
+        cd "$COMMON_KERNEL_FOLDER"
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        NOMOUNT_SETUP_URL="https://raw.githubusercontent.com/maxsteeel/nomount/refs/heads/dev/kernel/setup.sh"
+
+        nomount_cleanup() {
+          curl -fsSL --retry 3 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" \
+            | bash -s -- --cleanup >/dev/null 2>&1 || true
+        }
+
+        nomount_fail() {
+          nomount_cleanup
+          echo "::error::$1"
+          exit 1
+        }
+
+        echo "Integrating NoMount from the upstream dev branch..."
+        if ! curl -fsSL --retry 5 --retry-delay 5 --retry-all-errors "$NOMOUNT_SETUP_URL" \
+          | bash -s -- dev; then
+          nomount_fail "NoMount integration script failed"
+        fi
+
+        # The setup script vendors fs/nomount and registers it in fs/Kconfig;
+        # both must be present before CONFIG_NOMOUNT can take effect.
+        [ -L "fs/nomount" ] || nomount_fail "fs/nomount symlink missing after NoMount setup"
+        grep -q 'source "fs/nomount/Kconfig"' fs/Kconfig \
+          || nomount_fail "fs/Kconfig not registered for NoMount"
+
+        # Enable in defconfig (idempotent)
+        if ! grep -q '^CONFIG_NOMOUNT=y' "$DEFCONFIG"; then
+          echo "CONFIG_NOMOUNT=y" >> "$DEFCONFIG"
+        else
+          echo "CONFIG_NOMOUNT=y already present, skipping"
+        fi
+
+        echo "NoMount source commit: $(git -C NoMount rev-parse --short HEAD 2>/dev/null || echo unknown)"
+        echo "✅ NoMount integrated (CONFIG_NOMOUNT=y)"
+        echo "::endgroup::"
 
     - name: Add Build based configs
       shell: bash
@@ -2479,7 +2701,24 @@ runs:
         else
           patch -p1 < "$KERNEL_PATCHES_FOLDER/common/vendor_modules/0001-Support-conditional-vendor-modules-blacklisting-6.1-and-above.patch"
         fi
-        
+
+    - name: Skip BTF when libelf is unavailable
+      shell: bash
+      run: |
+        set -euo pipefail
+        if [ -e /usr/include/libelf.h ] || [ -e /usr/include/elfutils/libelf.h ]; then
+          if ldconfig -p 2>/dev/null | grep -q 'libelf\.so'; then
+            echo "libelf available; keeping CONFIG_DEBUG_INFO_BTF enabled"
+            exit 0
+          fi
+        fi
+        # apt can fail on transient DNS errors; resolve_btfids then cannot build
+        # without libelf, so drop BTF instead of failing the whole kernel build.
+        echo "libelf unavailable; disabling CONFIG_DEBUG_INFO_BTF for this build"
+        DEFCONFIG="$COMMON_KERNEL_FOLDER/arch/arm64/configs/gki_defconfig"
+        sed -i '/^CONFIG_DEBUG_INFO_BTF/d' "$DEFCONFIG"
+        printf 'CONFIG_DEBUG_INFO_BTF=n\nCONFIG_DEBUG_INFO_BTF_MODULES=n\n' >> "$DEFCONFIG"
+
     - name: Build Kernel
       id: build_kernel_step
       shell: bash
@@ -2503,7 +2742,24 @@ runs:
         MAP="-fdebug-prefix-map=${WORKSPACE}=."
         MPMAP="-fmacro-prefix-map=${WORKSPACE}=."
         FPMAP="-ffile-prefix-map=${WORKSPACE}=."
-        
+
+        # add_kcflag() - append kcflags without failing the build when the
+        # toolchain rejects a flag (probed with a tiny aarch64 compile)
+        add_kcflag() {
+          if printf 'int g(int a){return a+1;} int f(int a){return g(a)*2;}\n' \
+            | clang --target=aarch64-linux-gnu -O2 "$@" -x c - -c -o /dev/null 2>/dev/null; then
+            KCFLAGS="${KCFLAGS:+$KCFLAGS }$*"
+          else
+            # Expected on older vendor toolchains: keep it out of annotations
+            # so every kernel job does not get an MLGO warning.
+            echo "Toolchain rejected flag(s), skipping: $*"
+          fi
+        }
+
+        if [ "${{ inputs.mlgo }}" = "true" ]; then
+          add_kcflag -mllvm -regalloc-enable-advisor=release
+        fi
+
         export KCFLAGS="${KCFLAGS:-} $MAP $MPMAP $FPMAP -no-canonical-prefixes -fdiagnostics-color=never -Qunused-arguments -Wno-unused-command-line-argument -D__ANDROID_COMMON_KERNEL__"
         export KCPPFLAGS="${KCPPFLAGS:-} $MAP $MPMAP $FPMAP"
         
@@ -2602,22 +2858,14 @@ runs:
             ;;
         esac
 
-        # ── 修复 vendor 预编译模块 Unknown symbol（全设备、全内核版本）──────────
-        # 厂商分区预编译的 tls.ko / bluetooth.ko 依赖内核导出的 skmsg/sock_map 符号
-        # （sk_msg_*、sk_psock_*、tcp_bpf_sendmsg_redir、sk_filter_trim_cap 等）。
-        # 这些符号的导出依赖 BPF_SYSCALL + CGROUP_BPF + BPF_STREAM_PARSER
-        # （select NET_SOCK_MSG / STREAM_PARSER）以及 TLS=m / BT=m 的 select 链。
-        # 官方内核 .config 实测为 NET_SOCK_MSG=y + STREAM_PARSER=y。
-        # 此前 BPF_STREAM_PARSER 仅在 ip_set 功能开启时追加，且 patch 链可能干扰
-        # defconfig 的 select 链，导致模块加载报 Unknown symbol (err -22)。
-        # 在最终 .config 层显式对齐官方配置（olddefconfig 幂等，无害）。
-        scripts/config --file "$OUT/.config" \
-          -e BPF_SYSCALL \
-          -e CGROUP_BPF \
-          -e BPF_STREAM_PARSER \
-          -m TLS \
-          -m BT
-        echo "🔧 Aligned skmsg/sockmap symbol-export configs with stock kernel (fix tls.ko/bluetooth.ko Unknown symbol)"
+        # 不要在这里对 BT / RFKILL / TLS / BPF 做任何“对齐”。
+        # 这些功能在 6.1 及以后由厂商以预编译 .ko 形式随 system_dlkm 提供，
+        # 上游刻意保持 gki_defconfig 原值（BT=m、TLS=m）。把它们内置或关掉
+        # 都会让内核导出的符号 CRC 与厂商 .ko 不一致，实测后果：
+        #   bluetooth.ko: Exec format error
+        #   tls.ko: disagrees about version of symbol sk_psock_drop 等 28 项
+        #  BPF_STREAM_PARSER 仍由 Add IP SET & IPv6_NAT Support 步骤按上游
+        #  的版本/分支条件追加，此处不重复处理。
 
         # ── 修复 oplus_nfc 链接失败（n6x 等新内核分支）────────────────────────────
         # 部分新内核分支（如 mt6835 n6x）把 CONFIG_OPLUS_NFC 的 Kconfig default 改为 y，
@@ -2635,7 +2883,31 @@ runs:
         fi
 
         make LD="$COMMON_KERNEL_FOLDER/ld-wrapper" HOSTLD="$COMMON_KERNEL_FOLDER/ld-wrapper" O="$OUT" olddefconfig
-        
+
+        # ── 开机必需配置守卫 ─────────────────────────────────────────────────────
+        # 只有 DEVTMPFS 是真正致命的：缺失会让 ueventd 建不出设备节点，
+        # first-stage mount 失败卡第一屏。在编译前直接失败，比刷成砖再排查便宜。
+        #
+        # 不要把 SYSVIPC / POSIX_MQUEUE / IPC_NS / BT 之类列进来判死刑：
+        # 它们的取值由厂商 defconfig 片段决定，且 6.1 起 BT 受 RFKILL=m 钳制
+        # 只能是 m，判 =y 会让整个 6.x 矩阵在编译前就被误杀。其余项只打印
+        # 实际取值，供排障时对照，不改变构建结果。
+        echo "::group::Verify boot-critical configs"
+        if ! grep -qx "CONFIG_DEVTMPFS=y" "$OUT/.config"; then
+          echo "::error::CONFIG_DEVTMPFS is not =y (actual: $(grep -E '^CONFIG_DEVTMPFS=|^# CONFIG_DEVTMPFS ' "$OUT/.config" | head -1 || echo 'absent'))"
+          echo "The built Image would NOT boot. Aborting before packaging."
+          exit 1
+        fi
+        echo "✅ CONFIG_DEVTMPFS=y"
+
+        echo "Config report (ds=${OP_DS:-unset}, informational only):"
+        for opt in CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE CONFIG_IPC_NS \
+                   CONFIG_USER_NS CONFIG_PID_NS CONFIG_MACVLAN \
+                   CONFIG_BT CONFIG_RFKILL CONFIG_TLS; do
+          echo "  $(grep -E "^${opt}=|^# ${opt} " "$OUT/.config" | head -1 || echo "${opt}: absent")"
+        done
+        echo "::endgroup::"
+
         KCFLAGS="$KCFLAGS -Wno-error -pipe ${KCFLAGS_EXTRA}"
         KCPPFLAGS="$KCPPFLAGS -DCONFIG_OPTIMIZE_INLINING"
         
@@ -2914,7 +3186,48 @@ runs:
         cp "$IMAGE_PATH" "$AK3_FOLDER/Image"
 
         cd "$AK3_FOLDER"
-        
+
+        # Read the device kernel version from a dumped boot image. Some flashing
+        # apps cannot read block devices directly, and the boot image may keep
+        # the kernel wrapped or compressed, so try the unpacked kernel and then
+        # the running kernel before giving up.
+        python3 - <<'PY'
+        from pathlib import Path
+
+        script = Path("tools/ak3-core.sh")
+        text = script.read_text(encoding="utf-8")
+        old = '  dev_ver=$(extract_kernel_version "$BLOCK")\n'
+        new = (
+            '  local boot_dump="$AKHOME/.ak3_boot_check.img"\n'
+            '  local boot_dir="$AKHOME/.ak3_boot_check"\n'
+            '  rm -rf "$boot_dir"\n'
+            '  rm -f "$boot_dump"\n'
+            '  if ! dd if="$BLOCK" of="$boot_dump" bs=1048576 2>/dev/null; then\n'
+            '    rm -f "$boot_dump"\n'
+            '    abort "  -> ERROR: Unable to read device boot partition. Abort."\n'
+            '  fi\n'
+            '  dev_ver=$(extract_kernel_version "$boot_dump")\n'
+            '  if [ -z "$dev_ver" ]; then\n'
+            '    mkdir -p "$boot_dir"\n'
+            '    if (cd "$boot_dir" && magiskboot unpack "$boot_dump" >/dev/null 2>&1); then\n'
+            '      [ -f "$boot_dir/kernel" ] && dev_ver=$(extract_kernel_version "$boot_dir/kernel")\n'
+            '    fi\n'
+            '  fi\n'
+            '  if [ -z "$dev_ver" ]; then\n'
+            '    dev_ver=$(grep -oE "Linux version [0-9]+\\.[0-9]+\\.[0-9]+-android[0-9]+" /proc/version 2>/dev/null | head -n1 | cut -d" " -f3)\n'
+            '  fi\n'
+            '  rm -rf "$boot_dir"\n'
+            '  rm -f "$boot_dump"\n'
+        )
+        if new in text:
+            print("AK3 boot version check already patched")
+        elif old in text:
+            script.write_text(text.replace(old, new, 1), encoding="utf-8")
+            print("Patched AK3 boot version check to read a dumped boot image")
+        else:
+            raise SystemExit("AK3 boot version check pattern not found")
+        PY
+
         sed -i 's/do.check_boot_version=.*/do.check_boot_version=1/' anykernel.sh
         
         case "$OP_BRANCH" in
@@ -2993,8 +3306,8 @@ runs:
             echo "BakaSU Version: ${KSUVER:-unknown}"
             echo "BakaSU commit SHA: ${KSU_SHA:-unknown}"
           else
-            echo "SukiSU Version: ${KSUVER:-unknown}"
-            echo "SukiSU commit SHA: ${KSU_SHA:-unknown}"
+            echo "SukiSU-Nova Version: ${KSUVER:-unknown}"
+            echo "SukiSU-Nova commit SHA: ${KSU_SHA:-unknown}"
           fi
           if [ "${{ env.OP_SUSFS }}" = true ]; then
             echo "SUSFS Version: ${SUSVER:-unknown}"
@@ -3014,6 +3327,7 @@ runs:
           echo "Unicode Fix: ${{ env.OP_UNICODE }}"
           echo "NTSync: ${{ env.OP_NTSYNC }}"
           echo "Droidspaces: ${{ env.OP_DS }}"
+          echo "Faster SDP Charging Support: ${{ env.OP_SDP900MA }}"
           echo "Re-Kernel: ${{ inputs.use_rekernel }}"
           echo ""
           echo "Image SHA256: ${{ steps.collect_stats.outputs.image_sha256 }}"
